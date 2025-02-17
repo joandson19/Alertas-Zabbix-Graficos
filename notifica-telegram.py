@@ -78,7 +78,15 @@ async def main():
                 image_data = get_image(item_id, item_name, color_code)
                 
                 # Montar a mensagem que será enviada para o Telegram com formatação Markdown
-                mensagem_completa = f"{assunto}\n\n{mensagem}"
+                def escape_markdown(text):
+                    """Escapa caracteres especiais para Markdown V2"""
+                    escape_chars = r"_*[]()~`>#+-=|{}.!<>"
+                    return "".join(f"\\{char}" if char in escape_chars else char for char in text)
+
+                assunto_escapado = escape_markdown(assunto)
+                mensagem_escapada = escape_markdown(mensagem)
+
+                mensagem_completa = f"{assunto_escapado}\n\n{mensagem_escapada}"
                 
                 # Enviar a imagem e a mensagem formatada para o Telegram usando URL
                 bot = Bot(token=TELEGRAM_TOKEN)
@@ -86,7 +94,7 @@ async def main():
                     TELEGRAM_CHAT_ID,
                     photo=image_data,
                     caption=mensagem_completa,
-                    parse_mode=ParseMode.MARKDOWN
+                    parse_mode=ParseMode.MARKDOWN_V2
                 )
                 logger.info(f"Item '{item_name}' enviado para o Telegram.")
             else:
