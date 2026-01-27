@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-# Reescrito e Adaptado por Joandson Bezerra 
 
 import sys
 import re
@@ -17,8 +16,8 @@ URL_ZABBIX = "https://URL DO ZABBIX"
 USER = "login do zabbix"
 PASS = "senha do zabbix"
 log_file = '/usr/lib/zabbix/alertscripts/log/zabbix_telegram.log'
-max_log_size = 10 * 1024 * 1024
-log_count = 1
+max_log_size = 10 * 1024 * 1024  # Tamanho máximo do arquivo de log em bytes (10 MB)
+log_count = 1  # Número de arquivos de logs mantidos
 
 # Outras configurações
 WIDTH = "800"
