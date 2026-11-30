@@ -104,18 +104,3 @@ Item ID: {ITEM.ID1}
 | `chart3.php não retornou PNG` | Confira o login web, o acesso ao host, a URL base e se existe um redirecionamento para login ou MFA. |
 | O gateway aceitou, mas o WhatsApp não recebeu | Confira a sessão e os logs do gateway e valide o formato do destinatário com um número de teste. |
 
-## Publicação no GitHub
-
-Antes do primeiro commit, revise os arquivos que serão enviados. O `.gitignore` protege contra alguns arquivos locais, mas não remove segredos já rastreados pelo Git.
-
-```sh
-git init
-git add README.md .gitignore requirements.txt zabbix.example.json notifica-telegram.py notifica-whatsapp.py
-git diff --cached --name-only
-```
-
-Confirme que a lista não inclui configurações reais, backups ou logs. Confira também os termos de licença da integração original antes de definir uma licença para a publicação.
-
-## Créditos
-
-A integração foi adaptada de um [script da MarreraTech para Zabbix](https://github.com/MarreraTech/Zabbix/tree/main).
