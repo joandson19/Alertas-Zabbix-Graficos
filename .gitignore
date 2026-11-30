@@ -1,0 +1,20 @@
+# Configurações locais e segredos
+*.json
+!*.example.json
+.env
+.env.*
+!*.env.example
+
+# Backups, logs e arquivos gerados
+log/
+logs/
+*.log
+*.bak
+*.bkp
+*.backup
+*.old
+*~
+__pycache__/
+*.py[cod]
+.venv/
+venv/

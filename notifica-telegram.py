@@ -4,11 +4,11 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from loguru import logger
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.helpers import escape_markdown
 
@@ -83,24 +83,61 @@ def get_chart(client, base_url, config, item_id, color):
 
 def parse_message(message):
     item = re.search(r'Item ID:\s*([0-9]+)', message)
-    if not item:
-        raise AlertError('Item ID não encontrado na mensagem.')
     color_tag = re.search(r'#([0-9A-Fa-f]{6})#', message)
     color = color_tag.group(1).upper() if color_tag else '00C800'
     if color_tag:
         message = message.replace(color_tag.group(0), '')
-    return item.group(1), color, message
+    return item.group(1) if item else None, color, message
+
+
+def history_button(message, base_url, item_id):
+    endpoint = f'{base_url}/history.php'
+    expected = {'itemids[0]': [item_id], 'action': ['showgraph']}
+    lines = message.splitlines(keepends=True)
+    kept = []
+    found = False
+    for line in lines:
+        text = line.strip()
+        if text.startswith(f'{endpoint}?') and not re.search(r'\s|#', text):
+            if parse_qs(text.partition('?')[2], keep_blank_values=True) == expected:
+                found = True
+                continue
+        kept.append(line)
+    url = f'{endpoint}?{urlencode(expected, doseq=True)}'
+    caption = ''.join(kept).rstrip() if found else message
+    return caption, InlineKeyboardMarkup([[InlineKeyboardButton('Histórico do gráfico', url=url)]])
 
 
 async def send_alert(config, base_url, token, chat_id, subject, message):
     item_id, color, message = parse_message(message)
-    with httpx.Client(timeout=8.0, follow_redirects=False) as client:
-        _, image = get_chart(client, base_url, config, item_id, color)
+    keyboard = None
+    image = None
+    if item_id:
+        message, keyboard = history_button(message, base_url, item_id)
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=False) as client:
+                _, image = get_chart(client, base_url, config, item_id, color)
+        except (AlertError, httpx.RequestError, KeyError, TypeError, IndexError) as exc:
+            logger.warning('Gráfico indisponível para o Item ID {} ({}).', item_id,
+                           str(exc) if isinstance(exc, AlertError) else type(exc).__name__)
+    else:
+        logger.warning('Gráfico indisponível: Item ID não encontrado na mensagem.')
 
+    if image is None:
+        message = f'{message.rstrip()}\n\nGráfico indisponível.'.lstrip()
     caption = escape_markdown(f'{subject}\n\n{message}', version=2)
     async with Bot(token=token) as bot:
-        await bot.send_photo(chat_id=chat_id, photo=image, caption=caption, parse_mode=ParseMode.MARKDOWN_V2)
-    logger.info('Gráfico do Item ID {} enviado ao Telegram.', item_id)
+        if image is None:
+            await bot.send_message(chat_id=chat_id, text=caption,
+                                   parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
+            logger.info('Alerta sem gráfico enviado ao Telegram.')
+            return
+        sent = await bot.send_photo(chat_id=chat_id, photo=image, caption=caption,
+                                    parse_mode=ParseMode.MARKDOWN_V2, reply_markup=keyboard)
+    if sent.reply_markup and sent.reply_markup.inline_keyboard:
+        logger.info('Gráfico do Item ID {} enviado ao Telegram; botão confirmado pela API.', item_id)
+    else:
+        logger.warning('Gráfico do Item ID {} enviado ao Telegram; API retornou sem botão.', item_id)
 
 
 def main(argv):

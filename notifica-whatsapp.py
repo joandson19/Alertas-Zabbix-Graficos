@@ -3,7 +3,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from loguru import logger
@@ -26,6 +26,8 @@ def load_config():
     keys = ('zabbix_url', 'zabbix_api_token', 'zabbix_web_user', 'zabbix_web_password')
     if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k].strip() for k in keys):
         raise AlertError(f'Configuração incompleta em {CONFIG}.')
+    if not isinstance(config.get('whatsapp_text_fallback', False), bool):
+        raise AlertError('whatsapp_text_fallback deve ser true ou false.')
     url = urlsplit(config['zabbix_url'])
     if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise AlertError('Configure a URL HTTPS base do frontend, sem credenciais nem parâmetros.')
@@ -79,18 +81,43 @@ def get_graph(client, config, item_id, color):
 
 def parse_message(message):
     match = re.search(r'Item ID:\s*([0-9]+)', message)
-    if not match:
-        raise AlertError('Item ID não encontrado na mensagem.')
+    item_id = match.group(1) if match else None
     tag = re.search(r'#([0-9a-fA-F]{6})#', message)
     if tag:
-        return match.group(1), tag.group(1).upper(), message.replace(tag.group(0), '')
-    return match.group(1), '00C800', message
+        return item_id, tag.group(1).upper(), message.replace(tag.group(0), '')
+    return item_id, '00C800', message
+
+
+def label_history_link(message, base_url, item_id):
+    endpoint = f'{base_url}/history.php'
+    expected = {'itemids[0]': [item_id], 'action': ['showgraph']}
+    url = f'{endpoint}?{urlencode(expected, doseq=True)}'
+    lines = []
+    found = False
+    for line in message.splitlines(keepends=True):
+        text = line.strip()
+        if text.startswith(f'{endpoint}?') and not re.search(r'\s|#', text):
+            if parse_qs(text.partition('?')[2], keep_blank_values=True) == expected:
+                if not found:
+                    lines.extend(('Histórico do gráfico:\n', line))
+                    found = True
+                continue
+        lines.append(line)
+    if found:
+        return ''.join(lines)
+    return f'{message.rstrip()}\n\nHistórico do gráfico:\n{url}'
 
 
 def send_to_whatsapp(client, gateway, recipients, message, image):
     # Preserva o contrato multipart que o gateway existente recebe.
-    response = client.post(gateway, data={'recipients': recipients, 'message': message},
-                           files={'file': ('zabbix_graph.jpg', image, 'image/jpeg')})
+    if not message.strip():
+        raise AlertError('O gateway do WhatsApp exige uma mensagem, mesmo com anexo.')
+    fields = {'recipients': recipients, 'message': message}
+    if image is None:
+        response = client.post(gateway, files={key: (None, value) for key, value in fields.items()})
+    else:
+        response = client.post(gateway, data=fields,
+                               files={'file': ('zabbix_graph.jpg', image, 'image/jpeg')})
     if not response.is_success:
         raise AlertError(f'Gateway do WhatsApp retornou HTTP {response.status_code}.')
 
@@ -103,11 +130,26 @@ def main(argv):
         config = load_config()
         logger.add(LOG_FILE, rotation='10 MB', retention=1, diagnose=False)
         item_id, color, message = parse_message(message)
-        with httpx.Client(timeout=8, follow_redirects=False) as client:
-            image = get_graph(client, config, item_id, color)
+        try:
+            if not item_id:
+                raise AlertError('Item ID não encontrado na mensagem.')
+            with httpx.Client(timeout=8, follow_redirects=False) as client:
+                image = get_graph(client, config, item_id, color)
+        except (AlertError, httpx.RequestError, KeyError, TypeError, IndexError) as exc:
+            if not config.get('whatsapp_text_fallback', False):
+                raise
+            logger.warning('Gráfico indisponível ({}).',
+                           str(exc) if isinstance(exc, AlertError) else type(exc).__name__)
+            image = None
+            message = f'{message.rstrip()}\n\nGráfico indisponível.'.lstrip()
+        if item_id:
+            message = label_history_link(message, config['zabbix_url'].rstrip('/'), item_id)
         with httpx.Client(timeout=60, follow_redirects=False) as client:
             send_to_whatsapp(client, gateway, recipients, f'{subject}\n\n{message}', image)
-        logger.info('Gráfico do Item ID {} enviado ao gateway do WhatsApp.', item_id)
+        if image is None:
+            logger.info('Alerta sem gráfico aceito pelo gateway do WhatsApp.')
+        else:
+            logger.info('Gráfico do Item ID {} enviado ao gateway do WhatsApp.', item_id)
         return 0
     except AlertError as exc:
         logger.error('{}', exc)
