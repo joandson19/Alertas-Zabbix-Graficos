@@ -1,109 +1,133 @@
 #!/usr/bin/python3
-
-import sys
+import asyncio
+import json
 import re
-from datetime import datetime
-from loguru import logger
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
 import httpx
-from pyzabbix import ZabbixAPI
+from loguru import logger
 from telegram import Bot
 from telegram.constants import ParseMode
+from telegram.helpers import escape_markdown
 
-# Suas configurações e constantes
-TELEGRAM_TOKEN = sys.argv[1]
-TELEGRAM_CHAT_ID = sys.argv[2]
-URL_ZABBIX = "https://URL DO ZABBIX"
-USER = "login do zabbix"
-PASS = "senha do zabbix"
-log_file = '/usr/lib/zabbix/alertscripts/log/zabbix_telegram.log'
-max_log_size = 10 * 1024 * 1024  # Tamanho máximo do arquivo de log em bytes (10 MB)
-log_count = 1  # Número de arquivos de logs mantidos
 
-# Outras configurações
-WIDTH = "800"
-HEIGHT = "250"
-DRAW_TYPE = "5"
-PERIOD = "3600"
-NOW = datetime.now()
+CONFIG = Path('/etc/zabbix/notifica-telegram.json')
+LOG_FILE = '/usr/lib/zabbix/alertscripts/log/zabbix_telegram.log'
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
-# Configuração do logger
-logger.add(log_file, rotation=max_log_size, retention=log_count)
 
-def get_cookie():
-    with httpx.Client() as client:
-        response = client.get(
-            f"{URL_ZABBIX}/index.php?login=1&name={USER}&password={PASS}&enter=Enter"
-        )
-        return response.cookies
+class AlertError(Exception):
+    pass
 
-def extract_item_id(mensagem):
-    match = re.search(r'Item ID:\s*(\d+)', mensagem)
-    if match:
-        item_id = match.group(1)
-        return item_id
-    else:
-        return None
 
-def get_image(item_id, item_name, color_code):
-    with httpx.Client() as client:
-        response = client.get(
-            f"{URL_ZABBIX}/chart3.php?name={item_name}&period={PERIOD}&items[0][itemid]={item_id}&items[0][drawtype]={DRAW_TYPE}&items[0][color]={color_code}&width={WIDTH}&height={HEIGHT}",
-            cookies=get_cookie()
-        )
-        return response.content
-
-async def main():
+def rpc(client, base_url, method, params, *, token=None, legacy=False):
+    payload = {'jsonrpc': '2.0', 'method': method, 'params': params, 'id': 1}
+    headers = {}
+    if token:
+        if legacy:
+            payload['auth'] = token
+        else:
+            headers['Authorization'] = f'Bearer {token}'
+    response = client.post(f'{base_url}/api_jsonrpc.php', json=payload, headers=headers)
+    if not response.is_success:
+        raise AlertError(f'API {method}: HTTP {response.status_code}.')
     try:
-        assunto = sys.argv[3]  # Captura o assunto do argv[2]
-        mensagem = sys.argv[4]
-        item_id = extract_item_id(mensagem)
-        
-        color_code_match = re.search(r'#(.*?)#', mensagem)
-        if color_code_match:
-            color_code = color_code_match.group(1)
-            # Remover o código de cor da mensagem original
-            mensagem = mensagem.replace(color_code_match.group(0), "")
-        else:
-            color_code = "00C800"  # Cor padrão
-        
-        if item_id:
-            zapi = ZabbixAPI(URL_ZABBIX)
-            zapi.session.verify = False
-            zapi.login(USER, PASS)
-            item = zapi.item.get(filter={"itemid": item_id})
-            
-            if item:
-                item_name = item[0]["name"]
-                image_data = get_image(item_id, item_name, color_code)
-                
-                # Montar a mensagem que será enviada para o Telegram com formatação Markdown
-                def escape_markdown(text):
-                    """Escapa caracteres especiais para Markdown V2"""
-                    escape_chars = r"_*[]()~`>#+-=|{}.!<>"
-                    return "".join(f"\\{char}" if char in escape_chars else char for char in text)
+        data = response.json()
+    except ValueError:
+        raise AlertError(f'API {method}: a resposta não é JSON.') from None
+    if not isinstance(data, dict) or 'error' in data or 'result' not in data:
+        raise AlertError(f'API {method}: chamada recusada; verifique o token, a função e o proxy.')
+    return data['result']
 
-                assunto_escapado = escape_markdown(assunto)
-                mensagem_escapada = escape_markdown(mensagem)
 
-                mensagem_completa = f"{assunto_escapado}\n\n{mensagem_escapada}"
-                
-                # Enviar a imagem e a mensagem formatada para o Telegram usando URL
-                bot = Bot(token=TELEGRAM_TOKEN)
-                await bot.send_photo(
-                    TELEGRAM_CHAT_ID,
-                    photo=image_data,
-                    caption=mensagem_completa,
-                    parse_mode=ParseMode.MARKDOWN_V2
-                )
-                logger.info(f"Item '{item_name}' enviado para o Telegram.")
-            else:
-                logger.error(f"Item ID '{item_id}' não encontrado no Zabbix.")
-        else:
-            logger.error("Item ID não encontrado na mensagem.")
-    except Exception as e:
-        logger.exception("Ocorreu um erro:", exc_info=e)
+def get_chart(client, base_url, config, item_id, color):
+    version = rpc(client, base_url, 'apiinfo.version', [])
+    use_legacy_auth = str(version).split('.')[0] == '6'
+    items = rpc(
+        client, base_url, 'item.get', {'itemids': [item_id], 'output': ['name']},
+        token=config['zabbix_api_token'], legacy=use_legacy_auth,
+    )
+    if not items:
+        raise AlertError(f'Item ID {item_id} não encontrado ou sem permissão de leitura.')
+    item_name = items[0]['name']
 
-if __name__ == "__main__":
-    import asyncio
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(main())
+    # O token da API não autentica o frontend. O mesmo cliente mantém o cookie web.
+    login = client.post(f'{base_url}/index.php', data={
+        'name': config['zabbix_web_user'],
+        'password': config['zabbix_web_password'],
+        'enter': 'Sign in',
+    })
+    if 'index_mfa.php' in urlsplit(login.headers.get('location', '')).path:
+        raise AlertError('O login web exige MFA; a sessão não pode ser automatizada por este script.')
+    if not login.is_redirect or 'zbx_session' not in client.cookies:
+        raise AlertError(f'Login web sem sessão autenticada (HTTP {login.status_code}).')
+
+    chart = client.get(f'{base_url}/chart3.php', params={
+        'name': item_name,
+        'from': 'now-1h',
+        'to': 'now',
+        'items[0][itemid]': item_id,
+        'items[0][drawtype]': '5',
+        'items[0][color]': color,
+        'items[0][sortorder]': '0',
+        'width': '800',
+        'height': '250',
+    })
+    content_type = chart.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if not chart.is_success or content_type != 'image/png' or not chart.content.startswith(PNG_SIGNATURE):
+        raise AlertError(f'chart3.php não retornou PNG (HTTP {chart.status_code}); verifique a sessão e as permissões web.')
+    return item_name, chart.content
+
+
+def parse_message(message):
+    item = re.search(r'Item ID:\s*([0-9]+)', message)
+    if not item:
+        raise AlertError('Item ID não encontrado na mensagem.')
+    color_tag = re.search(r'#([0-9A-Fa-f]{6})#', message)
+    color = color_tag.group(1).upper() if color_tag else '00C800'
+    if color_tag:
+        message = message.replace(color_tag.group(0), '')
+    return item.group(1), color, message
+
+
+async def send_alert(config, base_url, token, chat_id, subject, message):
+    item_id, color, message = parse_message(message)
+    with httpx.Client(timeout=8.0, follow_redirects=False) as client:
+        _, image = get_chart(client, base_url, config, item_id, color)
+
+    caption = escape_markdown(f'{subject}\n\n{message}', version=2)
+    async with Bot(token=token) as bot:
+        await bot.send_photo(chat_id=chat_id, photo=image, caption=caption, parse_mode=ParseMode.MARKDOWN_V2)
+    logger.info('Gráfico do Item ID {} enviado ao Telegram.', item_id)
+
+
+def main(argv):
+    try:
+        if len(argv) != 5:
+            raise AlertError('Esperados quatro argumentos: token do bot, chat ID, assunto e mensagem.')
+        try:
+            config = json.loads(CONFIG.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise AlertError(f'Não foi possível ler a configuração em {CONFIG}.') from None
+        required = ('zabbix_url', 'zabbix_api_token', 'zabbix_web_user', 'zabbix_web_password')
+        if not isinstance(config, dict) or not all(isinstance(config.get(key), str) and config[key] for key in required):
+            raise AlertError(f'Preencha as chaves {", ".join(required)} em {CONFIG}.')
+        base_url = config['zabbix_url'].rstrip('/')
+        url = urlsplit(base_url)
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise AlertError('zabbix_url deve ser a URL HTTPS base do frontend, sem credenciais ou parâmetros.')
+        logger.add(config.get('log_file', LOG_FILE), rotation='10 MB', retention=1, diagnose=False)
+        asyncio.run(send_alert(config, base_url, *argv[1:]))
+        return 0
+    except AlertError as exc:
+        logger.error('{}', exc)
+    except Exception as exc:
+        # Exceções de terceiros podem incluir a URL com o token do Telegram.
+        logger.error('Falha ao processar o alerta ({}).', type(exc).__name__)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

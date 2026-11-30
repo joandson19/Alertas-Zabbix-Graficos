@@ -1,0 +1,6 @@
+{
+  "zabbix_url": "https://zabbix.example.org",
+  "zabbix_api_token": "TOKEN_DA_API_DO_ZABBIX",
+  "zabbix_web_user": "USUARIO_WEB_DE_LEITURA",
+  "zabbix_web_password": "SENHA_DA_CONTA_WEB"
+}
