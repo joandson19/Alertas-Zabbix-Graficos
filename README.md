@@ -363,4 +363,3 @@ A substituição dos scripts não exige reiniciar o Zabbix. Se necessário, rest
 - [Telegram Bot API](https://core.telegram.org/bots/api)
 - [python-telegram-bot](https://docs.python-telegram-bot.org/)
 
-Projeto adaptado da integração de alertas da [MarreraTech](https://github.com/MarreraTech/Zabbix/tree/main).
